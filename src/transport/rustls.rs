@@ -13,9 +13,12 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 pub(crate) use tokio_rustls::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use p12::PFX;
+use hmac::{Mac, SimpleHmac};
+use p12::{AlgorithmIdentifier, ContentInfo, PFX};
+use sha2::digest::core_api::BlockSizeUser;
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 pub struct TlsTransport {
     tcp: TcpTransport,
@@ -46,6 +49,7 @@ fn load_server_config(config: &TlsConfig) -> Result<ServerConfig> {
         .context("Missing `tls.pkcs12_password`")?;
     let buf = fs::read(pkcs12_path).context("Failed to read `tls.pkcs12`")?;
     let pfx = PFX::parse(buf.as_slice())?;
+    verify_pkcs12_mac(&pfx, pass)?;
 
     let certs = pfx.cert_bags(pass)?;
     let keys = pfx.key_bags(pass)?;
@@ -60,6 +64,94 @@ fn load_server_config(config: &TlsConfig) -> Result<ServerConfig> {
     Ok(ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(chain, key.into())?)
+}
+
+fn verify_pkcs12_mac(pfx: &PFX, password: &str) -> Result<()> {
+    let Some(mac_data) = &pfx.mac_data else {
+        return Ok(());
+    };
+
+    let verified = match &mac_data.mac.digest_algorithm {
+        AlgorithmIdentifier::Sha1 => pfx.verify_mac(password),
+        AlgorithmIdentifier::OtherAlg(alg) => {
+            let ContentInfo::Data(data) = &pfx.auth_safe else {
+                bail!("Unsupported PKCS#12 identity: authSafe is not password-integrity data");
+            };
+            let password = bmp_string(password);
+            let (salt, iterations, digest) =
+                (&mac_data.salt, mac_data.iterations, &mac_data.mac.digest);
+            match alg.algorithm_type.components().as_slice() {
+                [2, 16, 840, 1, 101, 3, 4, 2, 1] => {
+                    verify_hmac::<Sha256>(data, &password, salt, iterations, digest)
+                }
+                [2, 16, 840, 1, 101, 3, 4, 2, 2] => {
+                    verify_hmac::<Sha384>(data, &password, salt, iterations, digest)
+                }
+                [2, 16, 840, 1, 101, 3, 4, 2, 3] => {
+                    verify_hmac::<Sha512>(data, &password, salt, iterations, digest)
+                }
+                [2, 16, 840, 1, 101, 3, 4, 2, 4] => {
+                    verify_hmac::<Sha224>(data, &password, salt, iterations, digest)
+                }
+                _ => bail!("Unsupported PKCS#12 MAC algorithm {}", alg.algorithm_type),
+            }
+        }
+        _ => bail!("Unsupported PKCS#12 MAC algorithm"),
+    };
+
+    if !verified {
+        bail!("PKCS#12 MAC verification failed: wrong `tls.pkcs12_password` or corrupted identity");
+    }
+    Ok(())
+}
+
+fn verify_hmac<D: Digest + BlockSizeUser + Clone>(
+    data: &[u8],
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    expected: &[u8],
+) -> bool {
+    let key = pkcs12_mac_key::<D>(password, salt, iterations);
+    let Ok(mut mac) = <SimpleHmac<D> as Mac>::new_from_slice(&key) else {
+        return false;
+    };
+    mac.update(data);
+    mac.verify_slice(expected).is_ok()
+}
+
+// RFC 7292 Appendix B.2 key derivation with ID 3 (MAC key), whose length is
+// the hash output size, so a single round is enough.
+fn pkcs12_mac_key<D: Digest + BlockSizeUser>(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> Vec<u8> {
+    let v = D::block_size();
+    let fill = |s: &[u8]| -> Vec<u8> {
+        s.iter()
+            .copied()
+            .cycle()
+            .take(v * s.len().div_ceil(v))
+            .collect()
+    };
+
+    let mut a = D::new()
+        .chain_update(vec![3u8; v])
+        .chain_update(fill(salt))
+        .chain_update(fill(password))
+        .finalize();
+    for _ in 1..iterations.max(1) {
+        a = D::digest(&a);
+    }
+    a.to_vec()
+}
+
+fn bmp_string(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .chain([0, 0])
+        .collect()
 }
 
 fn load_client_config(config: &TlsConfig) -> Result<ClientConfig> {
@@ -231,6 +323,96 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    const IDENTITY_PASSWORD: &str = "rathole-test";
+
+    fn write_identity(mac: p12_keystore::MacAlgorithm) -> Result<tempfile::NamedTempFile> {
+        use p12_keystore::{
+            Certificate, EncryptionAlgorithm, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain,
+        };
+
+        let key = rcgen::KeyPair::generate()?;
+        let cert =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned()])?.self_signed(&key)?;
+        let chain = PrivateKeyChain::new(
+            "rathole test",
+            PrivateKey::from_der(key.serialized_der())?,
+            [Certificate::from_der(cert.der().as_ref())?],
+        );
+        let mut store = KeyStore::new();
+        store.add_entry("rathole test", KeyStoreEntry::PrivateKeyChain(chain));
+        let der = store
+            .writer(IDENTITY_PASSWORD)
+            .encryption_algorithm(EncryptionAlgorithm::PbeWithShaAnd3KeyTripleDesCbc)
+            .mac_algorithm(mac)
+            .write()?;
+
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(file.path(), der)?;
+        Ok(file)
+    }
+
+    fn tamper_mac(identity: &Path) -> Result<()> {
+        let mut der = fs::read(identity)?;
+        let digest = PFX::parse(&der)?
+            .mac_data
+            .context("identity has no MAC")?
+            .mac
+            .digest;
+        let offset = der
+            .windows(digest.len())
+            .position(|w| w == digest.as_slice())
+            .context("MAC digest not found in identity")?;
+        der[offset] ^= 0x01;
+        fs::write(identity, der)?;
+        Ok(())
+    }
+
+    #[test]
+    fn valid_identity_with_mac_loads() -> Result<()> {
+        for mac in [
+            p12_keystore::MacAlgorithm::HmacSha256,
+            p12_keystore::MacAlgorithm::HmacSha1,
+        ] {
+            let identity = write_identity(mac)?;
+            TlsTransport::new(
+                &server_transport(identity.path(), Some(IDENTITY_PASSWORD)),
+                TransportRole::Server,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn identity_with_modified_mac_is_rejected() -> Result<()> {
+        for mac in [
+            p12_keystore::MacAlgorithm::HmacSha256,
+            p12_keystore::MacAlgorithm::HmacSha1,
+        ] {
+            let identity = write_identity(mac)?;
+            tamper_mac(identity.path())?;
+
+            let error = TlsTransport::new(
+                &server_transport(identity.path(), Some(IDENTITY_PASSWORD)),
+                TransportRole::Server,
+            )
+            .expect_err("identity with a modified MAC should be rejected");
+            assert!(error.to_string().contains("MAC verification failed"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_identity_password_reports_mac_failure() -> Result<()> {
+        let identity = write_identity(p12_keystore::MacAlgorithm::HmacSha256)?;
+        let error = TlsTransport::new(
+            &server_transport(identity.path(), Some("wrong password")),
+            TransportRole::Server,
+        )
+        .expect_err("wrong password should be rejected");
+        assert!(error.to_string().contains("MAC verification failed"));
+        Ok(())
     }
 
     #[test]

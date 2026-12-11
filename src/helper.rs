@@ -105,6 +105,16 @@ pub async fn udp_connect<A: ToSocketAddrs>(addr: A, prefer_ipv6: bool) -> Result
     Ok(s)
 }
 
+fn proxy_host_port(url: &Url) -> Result<(&str, u16)> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("Proxy URL {} has no host", url))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("Proxy URL {} has no port", url))?;
+    Ok((host, port))
+}
+
 /// Create a TcpStream using a proxy
 /// e.g. socks5://user:pass@127.0.0.1:1080 http://127.0.0.1:8080
 pub async fn tcp_connect_with_proxy(
@@ -113,11 +123,7 @@ pub async fn tcp_connect_with_proxy(
 ) -> Result<TcpStream> {
     if let Some(url) = proxy {
         let addr = &addr.addr;
-        let mut s = TcpStream::connect((
-            url.host_str().expect("proxy url should have host field"),
-            url.port().expect("proxy url should have port field"),
-        ))
-        .await?;
+        let mut s = TcpStream::connect(proxy_host_port(url)?).await?;
 
         let auth = if !url.username().is_empty() || url.password().is_some() {
             Some(async_socks5::Auth {
@@ -468,5 +474,32 @@ mod proxy_protocol_tests {
     #[tokio::test]
     async fn v2_header_bytes_are_sent_before_payload_when_forwarding() {
         header_is_sent_before_payload("v2").await;
+    }
+}
+
+#[cfg(test)]
+mod proxy_url_tests {
+    use super::proxy_host_port;
+    use url::Url;
+
+    #[test]
+    fn explicit_proxy_port_is_used() {
+        let url = Url::parse("socks5://127.0.0.1:1080").unwrap();
+        assert_eq!(proxy_host_port(&url).unwrap(), ("127.0.0.1", 1080));
+    }
+
+    #[test]
+    fn http_proxy_on_default_port_is_accepted() {
+        for proxy in ["http://127.0.0.1:80", "http://user:pass@127.0.0.1"] {
+            let url = Url::parse(proxy).unwrap();
+            assert_eq!(proxy_host_port(&url).unwrap(), ("127.0.0.1", 80));
+        }
+    }
+
+    #[test]
+    fn socks5_proxy_without_port_is_an_error() {
+        let url = Url::parse("socks5://127.0.0.1").unwrap();
+        let err = proxy_host_port(&url).unwrap_err();
+        assert!(err.to_string().contains("has no port"));
     }
 }

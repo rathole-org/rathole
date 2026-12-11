@@ -234,6 +234,16 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_remote_addr_yields_ip_server_name() -> Result<()> {
+        let (host, _) = host_port_pair("[::1]:2333")?;
+        assert!(matches!(
+            ServerName::try_from(host)?,
+            ServerName::IpAddress(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn malformed_trusted_root_returns_error() -> Result<()> {
         let trusted_root = tempfile::NamedTempFile::new()?;
         fs::write(trusted_root.path(), b"not a PEM certificate")?;

@@ -59,8 +59,14 @@ pub async fn to_socket_addr<A: ToSocketAddrs>(addr: A) -> Result<SocketAddr> {
 }
 
 pub fn host_port_pair(s: &str) -> Result<(&str, u16)> {
-    let semi = s.rfind(':').expect("missing semicolon");
-    Ok((&s[..semi], s[semi + 1..].parse()?))
+    let (host, port) = s
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("Missing port in address {}", s))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    Ok((host, port.parse()?))
 }
 
 /// Create a UDP socket and connect to `addr`
@@ -468,5 +474,36 @@ mod proxy_protocol_tests {
     #[tokio::test]
     async fn v2_header_bytes_are_sent_before_payload_when_forwarding() {
         header_is_sent_before_payload("v2").await;
+    }
+}
+
+#[cfg(test)]
+mod host_port_pair_tests {
+    use super::host_port_pair;
+
+    #[test]
+    fn splits_hostname_and_ipv4() {
+        assert_eq!(
+            host_port_pair("example.com:2333").unwrap(),
+            ("example.com", 2333)
+        );
+        assert_eq!(
+            host_port_pair("127.0.0.1:2333").unwrap(),
+            ("127.0.0.1", 2333)
+        );
+    }
+
+    #[test]
+    fn strips_ipv6_brackets() {
+        assert_eq!(host_port_pair("[::1]:2333").unwrap(), ("::1", 2333));
+        assert_eq!(
+            host_port_pair("[2001:db8::1]:443").unwrap(),
+            ("2001:db8::1", 443)
+        );
+    }
+
+    #[test]
+    fn missing_port_is_an_error() {
+        assert!(host_port_pair("example.com").is_err());
     }
 }

@@ -2320,6 +2320,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "hex",
+ "hmac 0.12.1",
  "lazy_static",
  "notify",
  "openssl",

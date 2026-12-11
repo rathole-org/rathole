@@ -32,6 +32,7 @@ rustls = [
     "tokio-rustls",
     "rustls-native-certs",
     "p12",
+    "hmac",
 ]
 
 # Noise support
@@ -123,6 +124,7 @@ tokio-native-tls = { version = "0.3", optional = true }
 tokio-rustls = { version = "0.25", optional = true }
 rustls-native-certs = { version = "0.8.3", optional = true }
 p12 = { version = "0.6.3", optional = true }
+hmac = { version = "0.12", optional = true }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 openssl = { version = "0.10", features = ["vendored"], optional = true }

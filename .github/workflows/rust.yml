@@ -47,6 +47,9 @@ jobs:
           - os: windows-latest
             exe: rathole.exe
             target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            exe: rathole.exe
+            target: aarch64-pc-windows-msvc
           - os: macos-latest
             exe: rathole
             target: x86_64-apple-darwin
@@ -60,6 +63,17 @@ jobs:
         with:
           profile: minimal
       - uses: Swatinem/rust-cache@v1
+      # On Windows ARM64, `ring` (pulled in by the rustls features) compiles its
+      # assembly with clang, which MSVC alone cannot provide.
+      - name: Ensure clang is on PATH
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $llvm = 'C:\Program Files\LLVM\bin'
+            if (-not (Test-Path "$llvm\clang.exe")) { choco install llvm -y --no-progress }
+            Add-Content -Path $env:GITHUB_PATH -Value $llvm
+          }
       - name: Build
         run: cargo build
       - name: Run tests with native-tls

@@ -114,6 +114,26 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
     Ok(())
 }
 
+/// Run a single client or server from TOML without reading or watching a file.
+///
+/// Specify either a `[client]` or a `[server]` section. The configuration uses
+/// the same validation and defaults as a file. Send a shutdown signal to stop
+/// the instance before starting it again with different settings.
+pub async fn run_with_config(toml: &str, shutdown_rx: broadcast::Receiver<bool>) -> Result<()> {
+    let config = Config::from_str(toml)?;
+    let args = Cli::default();
+    match determine_run_mode(&config, &args) {
+        RunMode::Undetermine => anyhow::bail!("Specify exactly one of `[client]` or `[server]`"),
+        RunMode::Client if !cfg!(feature = "client") => anyhow::bail!("Client support is disabled"),
+        RunMode::Server if !cfg!(feature = "server") => anyhow::bail!("Server support is disabled"),
+        _ => {}
+    }
+
+    // Keep the sender alive so the service update loop waits instead of spinning.
+    let (_update_tx, update_rx) = mpsc::channel(1);
+    run_instance(config, args, shutdown_rx, update_rx).await
+}
+
 async fn run_instance(
     config: Config,
     args: Cli,

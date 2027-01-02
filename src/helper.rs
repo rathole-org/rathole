@@ -497,6 +497,13 @@ mod proxy_url_tests {
     }
 
     #[test]
+    fn proxy_without_host_is_an_error() {
+        let url = Url::parse("socks5:127.0.0.1:1080").unwrap();
+        let err = proxy_host_port(&url).unwrap_err();
+        assert!(err.to_string().contains("has no host"));
+    }
+
+    #[test]
     fn socks5_proxy_without_port_is_an_error() {
         let url = Url::parse("socks5://127.0.0.1").unwrap();
         let err = proxy_host_port(&url).unwrap_err();
